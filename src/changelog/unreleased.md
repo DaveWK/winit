@@ -47,6 +47,10 @@ changelog entry.
 - On Wayland, add `WindowExtWayland::can_split_content`.
 - On Wayland, add `WindowExtWayland::content_surfaces`.
 
+### Changed
+
+- Use the published `dpi` crate instead of the copy in the repository.
+
 ### Fixed
 
 - On Wayland, fix touches not being cancelled after one on a window that was closed.
