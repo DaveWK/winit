@@ -16,6 +16,7 @@ use crate::platform_impl::wayland::event_loop::sink::EventSink;
 use crate::platform_impl::wayland::WindowId;
 
 pub(super) mod input;
+pub(super) mod pace;
 
 /// The direction in which the two parts of split window content are placed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,17 +164,20 @@ impl TileObjects {
 ///
 /// 1. Create the tile with [`WindowExtWayland::create_content_tile`].
 /// 2. Set the layout with [`WindowExtWayland::set_content_layout`].
-/// 3. Present the second part of the content to the tile.
-/// 4. Present the first part of the content to the window.
+/// 3. Call [`Window::pre_present_notify`].
+/// 4. Present the second part of the content to the tile.
+/// 5. Present the first part of the content to the window.
 ///
-/// Repeat the steps from the second one for each frame.
+/// Repeat the steps from the second one for each frame. [`WindowEvent::RedrawRequested`] then waits
+/// until the compositor asks for a new frame of either part, so hiding one does not stop the other.
 ///
 /// To return to one surface:
 ///
 /// 1. Wait until [`input_held`](Self::input_held) is false, unless a failure leaves no time for it.
 /// 2. Call [`detach`](Self::detach) and set [`ContentLayout::Whole`].
-/// 3. Present all the content to the window. This removes the tile from the screen.
-/// 4. Drop the tile once the compositor has applied that present.
+/// 3. Call [`Window::pre_present_notify`].
+/// 4. Present all the content to the window. This removes the tile from the screen.
+/// 5. Drop the tile once [`is_retired`](Self::is_retired) is true.
 ///
 /// Dropping the tile takes effect immediately, so dropping it earlier can leave its part of the
 /// window blank for a moment. Dropping it while the content is still split also returns the window
@@ -189,6 +193,7 @@ impl TileObjects {
 ///
 /// [`WindowExtWayland::create_content_tile`]: crate::platform::wayland::WindowExtWayland::create_content_tile
 /// [`WindowExtWayland::set_content_layout`]: crate::platform::wayland::WindowExtWayland::set_content_layout
+/// [`Window::pre_present_notify`]: crate::window::Window::pre_present_notify
 #[derive(Debug)]
 pub struct ContentTile {
     /// The Wayland objects, which are destroyed on drop.
@@ -205,7 +210,7 @@ pub struct ContentTile {
     /// The sink for the events that end the input on the tile.
     events_sink: Arc<Mutex<EventSink>>,
 
-    /// The source that wakes up the event loop for those events.
+    /// The source that wakes up the event loop for those events and for redraws.
     event_loop_awakener: calloop::ping::Ping,
 
     /// The connection, which keeps the raw handles valid even without the window.
@@ -241,14 +246,43 @@ impl ContentTile {
     /// The tile disappears with the next present to the window, which should follow a change to
     /// [`ContentLayout::Whole`].
     ///
+    /// To use the tile again, set [`ContentLayout::Split`] before presenting to it, even if the
+    /// content is still split. Without that, the tile gets no frame callbacks, and
+    /// [`is_retired`](Self::is_retired) can become true while it is on screen.
+    ///
     /// This cancels the touches on the tile. The pointer and its buttons are not affected, unless
     /// the compositor moves the pointer to another surface.
+    ///
+    /// The window stops waiting for the frame callbacks of earlier presents. The next call to
+    /// [`Window::pre_present_notify`] requests a new one, which [`is_retired`](Self::is_retired)
+    /// depends on.
+    ///
+    /// [`Window::pre_present_notify`]: crate::window::Window::pre_present_notify
     pub fn detach(&self) {
         // The surface is synchronized, so this is cached until the parent's next commit.
         self.objects.surface.attach(None, 0, 0);
         self.objects.surface.commit();
 
-        self.update_window(WindowState::cancel_tile_touches);
+        self.update_window(WindowState::content_tile_detached);
+    }
+
+    /// Whether the tile was detached and can be dropped without leaving its area blank.
+    ///
+    /// This becomes true when the window receives a frame callback that was requested after the
+    /// latest [`detach`](Self::detach). The compositor has then applied the present that removed
+    /// the tile. A redraw alone does not prove that, since it can have other reasons. A window that
+    /// is hidden may not receive the callback until it is visible again.
+    ///
+    /// To check this as soon as possible, call [`Window::request_redraw`] after that present. The
+    /// [`WindowEvent::RedrawRequested`] waits for the callback.
+    ///
+    /// This is false while the content is split, and true if the window is gone.
+    ///
+    /// [`Window::request_redraw`]: crate::window::Window::request_redraw
+    pub fn is_retired(&self) -> bool {
+        self.window_state.upgrade().map_or(true, |window_state| {
+            window_state.lock().unwrap_or_else(PoisonError::into_inner).tile_retired()
+        })
     }
 
     /// Update the state of the window, and send the events that this results in.
@@ -261,9 +295,6 @@ impl ContentTile {
         // NOTE: This also runs on drop, where a panic elsewhere must not cause another one.
         let mut window_state = window_state.lock().unwrap_or_else(PoisonError::into_inner);
         let events = update(&mut window_state);
-        if events.is_empty() {
-            return;
-        }
 
         // NOTE: The state of the window stays locked to keep the order of the events.
         let mut events_sink = self.events_sink.lock().unwrap_or_else(PoisonError::into_inner);
@@ -273,6 +304,7 @@ impl ContentTile {
         drop(events_sink);
         drop(window_state);
 
+        // This is needed even without events, because a redraw may no longer have to wait.
         self.event_loop_awakener.ping();
     }
 }

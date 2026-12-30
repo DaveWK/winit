@@ -7,9 +7,10 @@ use ahash::AHashMap;
 use sctk::reexports::calloop::LoopHandle;
 use sctk::reexports::client::backend::ObjectId;
 use sctk::reexports::client::globals::GlobalList;
+use sctk::reexports::client::protocol::wl_callback::{self, WlCallback};
 use sctk::reexports::client::protocol::wl_output::WlOutput;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
-use sctk::reexports::client::{Connection, Proxy, QueueHandle};
+use sctk::reexports::client::{Connection, Dispatch, Proxy, QueueHandle};
 
 use sctk::compositor::{CompositorHandler, CompositorState};
 use sctk::output::{OutputHandler, OutputState};
@@ -403,26 +404,44 @@ impl CompositorHandler for WinitState {
         self.scale_factor_changed(surface, scale_factor as f64, true)
     }
 
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &WlSurface, _: u32) {
-        let window_id = super::make_wid(surface);
-        let window = match self.windows.get_mut().get(&window_id) {
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: u32) {
+        // Winit requests its frame callbacks with a generation. See the `Dispatch` below.
+    }
+}
+
+/// The frame callbacks of the content surfaces, with their window and generation.
+impl Dispatch<WlCallback, (WindowId, u64)> for WinitState {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        _: wl_callback::Event,
+        (window_id, generation): &(WindowId, u64),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // NOTE: In theory, the id can match a new window whose surface has the same address. That
+        // is harmless. A new window does a roundtrip before its first request, which delivers what
+        // was still queued for the old surface. It ignores callbacks while it isn't waiting.
+        let window = match state.windows.get_mut().get(window_id) {
             Some(window) => window,
             None => return,
         };
 
+        if !window.lock().unwrap().frame_callback_received(*generation) {
+            return;
+        }
+
         // In case we have a redraw requested we must indicate the wake up.
-        if self
+        if state
             .window_requests
             .get_mut()
-            .get(&window_id)
+            .get(window_id)
             .unwrap()
             .redraw_requested
             .load(Ordering::Relaxed)
         {
-            self.dispatched_events = true;
+            state.dispatched_events = true;
         }
-
-        window.lock().unwrap().frame_callback_received();
     }
 }
 

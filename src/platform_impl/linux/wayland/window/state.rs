@@ -34,6 +34,7 @@ use sctk::subcompositor::SubcompositorState;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 
 use super::content::input::{self, Content, ContentInput};
+use super::content::pace::{FramePace, TilePace};
 use super::content::{ContentLayout, TileObjects, TilePosition};
 use crate::cursor::CustomCursor as RootCustomCursor;
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Size};
@@ -145,8 +146,8 @@ pub struct WindowState {
     /// configure.
     initial_size: Option<Size>,
 
-    /// The state of the frame callback.
-    frame_callback_state: FrameCallbackState,
+    /// The wait for the next frame callback, which throttles the redraws.
+    frame_pace: FramePace,
 
     /// The state of the subcompositor to create the content tile.
     subcompositor: Option<Arc<SubcompositorState>>,
@@ -231,7 +232,7 @@ impl WindowState {
             decorate: true,
             fractional_scale,
             frame: None,
-            frame_callback_state: FrameCallbackState::None,
+            frame_pace: FramePace::default(),
             seat_focus: Default::default(),
             has_pending_move: None,
             ime_allowed: false,
@@ -272,30 +273,36 @@ impl WindowState {
         })
     }
 
-    /// Get the current state of the frame callback.
-    pub fn frame_callback_state(&self) -> FrameCallbackState {
-        self.frame_callback_state
+    /// Whether a frame callback was requested but has not arrived, so redraws are held back.
+    pub fn is_waiting_for_frame(&self) -> bool {
+        self.frame_pace.is_waiting()
     }
 
-    /// The frame callback was received, but not yet sent to the user.
-    pub fn frame_callback_received(&mut self) {
-        self.frame_callback_state = FrameCallbackState::Received;
-    }
-
-    /// Reset the frame callbacks state.
-    pub fn frame_callback_reset(&mut self) {
-        self.frame_callback_state = FrameCallbackState::None;
+    /// A frame callback of the generation arrived.
+    ///
+    /// Returns whether it releases the redraw. Outdated callbacks don't.
+    pub fn frame_callback_received(&mut self, generation: u64) -> bool {
+        self.frame_pace.done(generation)
     }
 
     /// Request a frame callback if we don't have one for this window in flight.
+    ///
+    /// While the content is split, this requests one for the content tile as well.
     pub fn request_frame_callback(&mut self) {
         let surface = self.window.wl_surface();
-        match self.frame_callback_state {
-            FrameCallbackState::None | FrameCallbackState::Received => {
-                self.frame_callback_state = FrameCallbackState::Requested;
-                surface.frame(&self.queue_handle, surface.clone());
-            },
-            FrameCallbackState::Requested => (),
+        let window_id = make_wid(surface);
+
+        let in_flight = self.frame_pace.is_waiting();
+        let generation = self.frame_pace.request();
+        if !in_flight {
+            surface.frame(&self.queue_handle, (window_id, generation));
+        }
+
+        let split = self.is_split();
+        if let Some(tile) = self.content_tile.as_mut().filter(|_| split) {
+            if tile.pace.request(generation) {
+                tile.objects.surface.frame(&self.queue_handle, (window_id, generation));
+            }
         }
     }
 
@@ -753,8 +760,21 @@ impl WindowState {
             number: self.tile_count,
             objects: objects.clone(),
             position: TilePosition::default(),
+            pace: TilePace::default(),
         });
         Ok(objects)
+    }
+
+    /// The content of the content tile is being removed.
+    ///
+    /// This cancels the touches on it, and ends the wait for earlier frame callbacks.
+    ///
+    /// Returns the events to send.
+    pub(super) fn content_tile_detached(&mut self) -> Vec<WindowEvent> {
+        if let Some(tile) = self.content_tile.as_mut() {
+            tile.pace.detach(&mut self.frame_pace);
+        }
+        self.cancel_tile_touches()
     }
 
     /// Forget the content tile, whose owner no longer needs it.
@@ -766,7 +786,12 @@ impl WindowState {
     /// Returns the events to send, and whether the owner has to destroy the objects.
     pub(super) fn content_tile_dropped(&mut self) -> (Vec<WindowEvent>, bool) {
         let events = self.cancel_tile_touches();
-        if self.is_split() {
+        let retired = self.tile_retired();
+        let split = self.is_split();
+        if let Some(tile) = self.content_tile.as_ref() {
+            tile.pace.dropped(split, &mut self.frame_pace);
+        }
+        if split {
             let _ = self.set_content_layout(ContentLayout::Whole);
         }
 
@@ -774,7 +799,9 @@ impl WindowState {
         let destroy = resting.is_none();
         if let Some(tile) = resting {
             // The owner expects that dropping the tile removes it from the screen immediately.
-            tile.objects.unmap();
+            if !retired {
+                tile.objects.unmap();
+            }
             self.resting_tiles.push(tile);
         }
         (events, destroy)
@@ -795,7 +822,7 @@ impl WindowState {
     }
 
     /// Cancel the touches of all seats on the content tile, and return the events to send.
-    pub(super) fn cancel_tile_touches(&mut self) -> Vec<WindowEvent> {
+    fn cancel_tile_touches(&mut self) -> Vec<WindowEvent> {
         let Some(tile) = self.content_tile.as_ref().map(|tile| tile.number) else {
             return Vec::new();
         };
@@ -811,6 +838,12 @@ impl WindowState {
         self.content_tile.as_ref().is_some_and(|tile| {
             self.content_input.values().any(|input| input.child_held(tile.number))
         })
+    }
+
+    /// Whether the content tile was detached and is no longer on screen.
+    pub(super) fn tile_retired(&self) -> bool {
+        let split = self.is_split();
+        self.content_tile.as_ref().is_some_and(|tile| tile.pace.is_retired(split, &self.frame_pace))
     }
 
     /// Whether the pointer could be on another surface of the window than its own.
@@ -939,6 +972,8 @@ impl WindowState {
         if let Some(tile) = self.content_tile.as_mut() {
             tile.position.set(rects.map(|rects| rects.offset));
             if let Some(rects) = rects {
+                tile.pace.split();
+
                 // NOTE: The position is part of the parent's state, and the rest of the child's.
                 // The buffer scale stays at 1, because the viewporter is used only together with
                 // fractional scaling.
@@ -1492,6 +1527,9 @@ struct RegisteredTile {
 
     /// The position in the window.
     position: TilePosition,
+
+    /// The part that it takes in pacing the redraws.
+    pace: TilePace,
 }
 
 /// The state of the cursor grabs.
@@ -1508,18 +1546,6 @@ impl GrabState {
     fn new() -> Self {
         Self { user_grab_mode: CursorGrabMode::None, current_grab_mode: CursorGrabMode::None }
     }
-}
-
-/// The state of the frame callback.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameCallbackState {
-    /// No frame callback was requested.
-    #[default]
-    None,
-    /// The frame callback was requested, but not yet arrived, the redraw events are throttled.
-    Requested,
-    /// The callback was marked as done, and user could receive redraw requested
-    Received,
 }
 
 impl From<ResizeDirection> for XdgResizeEdge {
