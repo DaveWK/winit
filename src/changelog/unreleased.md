@@ -40,6 +40,13 @@ changelog entry.
 
 ## Unreleased
 
+### Added
+
+- On Wayland, add `WindowExtWayland::create_content_tile` and `ContentTile`, a child surface that shows part of the content of a window.
+- On Wayland, add `WindowExtWayland::set_content_layout`, `ContentLayout` and `SplitAxis` to split the content of a window between its surface and its `ContentTile`.
+- On Wayland, add `WindowExtWayland::can_split_content`.
+- On Wayland, add `WindowExtWayland::content_surfaces`.
+
 ### Fixed
 
 - On Wayland, fix touches not being cancelled after one on a window that was closed.

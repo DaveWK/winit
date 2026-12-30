@@ -1,6 +1,8 @@
 //! The state of the window, which is shared with the event-loop.
 
+use std::ffi::c_void;
 use std::num::NonZeroU32;
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -21,6 +23,7 @@ use sctk::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use sctk::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge as XdgResizeEdge;
 
 use sctk::compositor::{CompositorState, Region, SurfaceData, SurfaceDataExt};
+use sctk::error::GlobalError;
 use sctk::seat::pointer::{PointerDataExt, ThemedPointer};
 use sctk::shell::xdg::window::{DecorationMode, Window, WindowConfigure};
 use sctk::shell::xdg::XdgSurface;
@@ -30,12 +33,14 @@ use sctk::shm::Shm;
 use sctk::subcompositor::SubcompositorState;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 
+use super::content::{ContentLayout, TileObjects};
 use crate::cursor::CustomCursor as RootCustomCursor;
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use crate::error::{ExternalError, NotSupportedError};
 use crate::platform_impl::wayland::logical_to_physical_rounded;
 use crate::platform_impl::wayland::types::cursor::{CustomCursor, SelectedCursor};
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
+use crate::platform_impl::wayland::types::wp_viewporter::ViewporterState;
 use crate::platform_impl::{PlatformCustomCursor, WindowId};
 use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
 
@@ -141,6 +146,18 @@ pub struct WindowState {
     /// The state of the frame callback.
     frame_callback_state: FrameCallbackState,
 
+    /// The state of the subcompositor to create the content tile.
+    subcompositor: Option<Arc<SubcompositorState>>,
+
+    /// The state of the viewporter to create the content tile.
+    viewporter: Option<ViewporterState>,
+
+    /// The content tile of the window, for as long as its owner keeps it.
+    content_tile: Option<RegisteredTile>,
+
+    /// Whether the window receives pointer and touch input.
+    cursor_hittest: bool,
+
     viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
     blur: Option<OrgKdeKwinBlur>,
@@ -188,6 +205,8 @@ impl WindowState {
             blur_manager: winit_state.kwin_blur_manager.clone(),
             compositor,
             connection,
+            content_tile: None,
+            cursor_hittest: true,
             csd_fails: false,
             cursor_grab_mode: GrabState::new(),
             selected_cursor: Default::default(),
@@ -213,12 +232,14 @@ impl WindowState {
             custom_cursor_pool: winit_state.custom_cursor_pool.clone(),
             size: initial_size.to_logical(1.),
             stateless_size: initial_size.to_logical(1.),
+            subcompositor: winit_state.subcompositor_state.clone(),
             initial_size: Some(initial_size),
             text_inputs: Vec::new(),
             theme,
             title: String::default(),
             transparent: false,
             viewport,
+            viewporter: winit_state.viewporter_state.clone(),
             window,
         }
     }
@@ -656,9 +677,15 @@ impl WindowState {
 
     /// Reissue the transparency hint to the compositor.
     pub fn reload_transparency_hint(&self) {
-        let surface = self.window.wl_surface();
+        self.set_surface_opaque(self.window.wl_surface(), !self.transparent);
+        if let Some(tile) = self.content_tile.as_ref().filter(|_| self.is_split()) {
+            self.set_surface_opaque(&tile.objects.surface, !self.transparent);
+        }
+    }
 
-        if self.transparent {
+    /// Mark all or nothing of the surface as opaque.
+    fn set_surface_opaque(&self, surface: &WlSurface, opaque: bool) {
+        if !opaque {
             surface.set_opaque_region(None);
         } else if let Ok(region) = Region::new(&*self.compositor) {
             region.add(0, 0, i32::MAX, i32::MAX);
@@ -666,6 +693,133 @@ impl WindowState {
         } else {
             warn!("Failed to mark window opaque.");
         }
+    }
+
+    /// Whether the content is divided between the window and its content tile.
+    fn is_split(&self) -> bool {
+        self.content_tile.as_ref().is_some_and(|tile| tile.position.is_some())
+    }
+
+    /// Whether nothing about the window or the compositor prevents splitting the content.
+    pub fn can_split_content(&self) -> bool {
+        let GrabState { user_grab_mode, current_grab_mode } = self.cursor_grab_mode;
+        self.subcompositor.is_some()
+            && self.viewporter.is_some()
+            && self.frame.as_ref().map_or(true, |frame| frame.is_hidden())
+            && self.blur.is_none()
+            && user_grab_mode == CursorGrabMode::None
+            && current_grab_mode == CursorGrabMode::None
+    }
+
+    /// Create and register the objects of the content tile.
+    pub(super) fn create_content_tile(&mut self) -> Result<TileObjects, NotSupportedError> {
+        let (Some(subcompositor), Some(viewporter), None) =
+            (&self.subcompositor, &self.viewporter, &self.content_tile)
+        else {
+            return Err(NotSupportedError::new());
+        };
+
+        // Create this first, so that a failure leaves nothing behind.
+        let input_region = self.input_region().map_err(|_| NotSupportedError::new())?;
+
+        // NOTE: Subsurfaces start in the synchronized mode.
+        let parent = self.window.wl_surface().clone();
+        let (subsurface, surface) = subcompositor.create_subsurface(parent, &self.queue_handle);
+        let viewport = viewporter.get_viewport(&surface, &self.queue_handle);
+        surface.set_input_region(input_region.as_ref().map(Region::wl_region));
+        let objects = TileObjects { surface, subsurface, viewport };
+        self.content_tile = Some(RegisteredTile { objects: objects.clone(), position: None });
+        Ok(objects)
+    }
+
+    /// Forget the content tile, whose owner is about to destroy it.
+    pub(super) fn content_tile_dropped(&mut self) {
+        if self.is_split() {
+            let _ = self.set_content_layout(ContentLayout::Whole);
+        }
+        self.content_tile = None;
+    }
+
+    /// Set whether the window receives pointer and touch input.
+    ///
+    /// NOTE: This doesn't commit, like [`Self::set_content_layout`].
+    pub fn set_cursor_hittest(&mut self, hittest: bool) -> Result<(), GlobalError> {
+        let old = std::mem::replace(&mut self.cursor_hittest, hittest);
+        let region = match self.input_region() {
+            Ok(region) => region,
+            Err(err) => {
+                self.cursor_hittest = old;
+                return Err(err);
+            },
+        };
+
+        let region = region.as_ref().map(Region::wl_region);
+        self.window.wl_surface().set_input_region(region);
+        if let Some(tile) = self.content_tile.as_ref() {
+            tile.objects.surface.set_input_region(region);
+        }
+        Ok(())
+    }
+
+    /// The input region of the content surfaces, where [`None`] covers all of a surface.
+    fn input_region(&self) -> Result<Option<Region>, GlobalError> {
+        if self.cursor_hittest {
+            return Ok(None);
+        }
+
+        let region = Region::new(&*self.compositor)?;
+        region.add(0, 0, 0, 0);
+        Ok(Some(region))
+    }
+
+    /// Request the given layout for the current size of the window.
+    ///
+    /// NOTE: This doesn't commit. The state applies once the user presents to the surfaces.
+    pub fn set_content_layout(&mut self, layout: ContentLayout) -> Result<(), NotSupportedError> {
+        let rects = layout.rects(self.size);
+        if layout != ContentLayout::Whole
+            && (rects.is_none() || self.content_tile.is_none() || !self.can_split_content())
+        {
+            return Err(NotSupportedError::new());
+        }
+
+        if let Some(viewport) = self.viewport.as_ref() {
+            let size = rects.map_or(self.size, |rects| rects.parent);
+            viewport.set_destination(size.width as _, size.height as _);
+        }
+
+        if let Some(tile) = self.content_tile.as_mut() {
+            tile.position = rects.map(|rects| rects.offset);
+            if let Some(rects) = rects {
+                // NOTE: The position is part of the parent's state, and the rest of the child's.
+                // The buffer scale stays at 1, because the viewporter is used only together with
+                // fractional scaling.
+                let TileObjects { subsurface, viewport, .. } = &tile.objects;
+                subsurface.set_position(rects.offset.0, rects.offset.1);
+                viewport.set_destination(rects.child.width as _, rects.child.height as _);
+            }
+        }
+
+        self.reload_transparency_hint();
+
+        Ok(())
+    }
+
+    /// The surfaces that hold the content and their positions in the window, parent first.
+    pub fn content_surfaces(&self) -> Vec<(NonNull<c_void>, LogicalPosition<f64>)> {
+        let parent = (self.window.wl_surface(), (0, 0));
+        let child = self
+            .content_tile
+            .as_ref()
+            .and_then(|tile| tile.position.map(|position| (&tile.objects.surface, position)));
+
+        std::iter::once(parent)
+            .chain(child)
+            .filter_map(|(surface, (x, y))| {
+                let surface = NonNull::new(surface.id().as_ptr().cast())?;
+                Some((surface, LogicalPosition::new(x.into(), y.into())))
+            })
+            .collect()
     }
 
     /// Try to resize the window when the user can do so.
@@ -713,7 +867,10 @@ impl WindowState {
         );
 
         // Update the target viewport, this is used if and only if fractional scaling is in use.
-        if let Some(viewport) = self.viewport.as_ref() {
+        //
+        // NOTE: While the content is split the viewport covers only a part of the window, and the
+        // user sets the layout for the new size before the next commit.
+        if let Some(viewport) = self.viewport.as_ref().filter(|_| !self.is_split()) {
             // Set inner size without the borders.
             viewport.set_destination(self.size.width as _, self.size.height as _);
         }
@@ -859,6 +1016,11 @@ impl WindowState {
 
     /// Set the cursor grabbing state on the top-level.
     pub fn set_cursor_grab(&mut self, mode: CursorGrabMode) -> Result<(), ExternalError> {
+        // The grab would apply only to the part of the window that the parent surface covers.
+        if mode != CursorGrabMode::None && self.is_split() {
+            return Err(ExternalError::NotSupported(NotSupportedError::new()));
+        }
+
         if self.cursor_grab_mode.user_grab_mode == mode {
             return Ok(());
         }
@@ -1164,6 +1326,15 @@ impl Drop for WindowState {
         // NOTE: the wl_surface used by the window is being cleaned up when
         // dropping SCTK `Window`.
     }
+}
+
+/// A content tile that its owner has not dropped yet.
+struct RegisteredTile {
+    /// The Wayland objects, which the owner destroys.
+    objects: TileObjects,
+
+    /// The position in the window, in logical units, or [`None`] while the content is not split.
+    position: Option<(i32, i32)>,
 }
 
 /// The state of the cursor grabs.

@@ -11,7 +11,7 @@ use sctk::globals::GlobalData;
 use crate::platform_impl::wayland::state::WinitState;
 
 /// Viewporter.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ViewporterState {
     viewporter: WpViewporter,
 }

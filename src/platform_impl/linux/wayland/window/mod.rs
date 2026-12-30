@@ -9,14 +9,14 @@ use sctk::reexports::client::protocol::wl_display::WlDisplay;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::{Proxy, QueueHandle};
 
-use sctk::compositor::{CompositorState, Region, SurfaceData};
+use sctk::compositor::SurfaceData;
 use sctk::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use sctk::shell::xdg::window::{Window as SctkWindow, WindowDecorations};
 use sctk::shell::WaylandSurface;
 
 use tracing::warn;
 
-use crate::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
+use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
 use crate::event::{Ime, WindowEvent};
 use crate::event_loop::AsyncRequestSerial;
@@ -34,8 +34,10 @@ use super::state::WinitState;
 use super::types::xdg_activation::XdgActivationTokenData;
 use super::{ActiveEventLoop, WaylandError, WindowId};
 
+mod content;
 pub(crate) mod state;
 
+pub use content::{ContentLayout, ContentTile, SplitAxis};
 pub use state::WindowState;
 
 /// The Wayland window.
@@ -48,9 +50,6 @@ pub struct Window {
 
     /// The state of the window.
     window_state: Arc<Mutex<WindowState>>,
-
-    /// Compositor to handle WlRegion stuff.
-    compositor: Arc<CompositorState>,
 
     /// The wayland display used solely for raw window handle.
     #[allow(dead_code)]
@@ -89,7 +88,6 @@ impl Window {
         let monitors = state.monitors.clone();
 
         let surface = state.compositor_state.create_surface(&queue_handle);
-        let compositor = state.compositor_state.clone();
         let xdg_activation =
             state.xdg_activation.as_ref().map(|activation_state| activation_state.global().clone());
         let display = event_loop_window_target.connection.display();
@@ -221,7 +219,6 @@ impl Window {
             display,
             monitors,
             window_id,
-            compositor,
             window_state,
             queue_handle,
             xdg_activation,
@@ -234,6 +231,28 @@ impl Window {
 
     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
         NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
+    }
+
+    pub(crate) fn can_split_content(&self) -> bool {
+        self.window_state.lock().unwrap().can_split_content()
+    }
+
+    pub(crate) fn create_content_tile(&self) -> Result<ContentTile, NotSupportedError> {
+        let mut window_state = self.window_state.lock().unwrap();
+        let objects = window_state.create_content_tile()?;
+        let connection = window_state.connection.clone();
+        Ok(ContentTile::new(objects, Arc::downgrade(&self.window_state), connection))
+    }
+
+    pub(crate) fn set_content_layout(
+        &self,
+        layout: ContentLayout,
+    ) -> Result<(), NotSupportedError> {
+        self.window_state.lock().unwrap().set_content_layout(layout)
+    }
+
+    pub(crate) fn content_surfaces(&self) -> Vec<(NonNull<c_void>, LogicalPosition<f64>)> {
+        self.window_state.lock().unwrap().content_surfaces()
     }
 }
 
@@ -583,19 +602,11 @@ impl Window {
 
     #[inline]
     pub fn set_cursor_hittest(&self, hittest: bool) -> Result<(), ExternalError> {
-        let surface = self.window.wl_surface();
-
-        if hittest {
-            surface.set_input_region(None);
-            Ok(())
-        } else {
-            let region = Region::new(&*self.compositor).map_err(|_| {
-                ExternalError::Os(os_error!(OsError::Misc("failed to set input region.")))
-            })?;
-            region.add(0, 0, 0, 0);
-            surface.set_input_region(Some(region.wl_region()));
-            Ok(())
-        }
+        self.window_state
+            .lock()
+            .unwrap()
+            .set_cursor_hittest(hittest)
+            .map_err(|_| ExternalError::Os(os_error!(OsError::Misc("failed to set input region."))))
     }
 
     #[inline]
