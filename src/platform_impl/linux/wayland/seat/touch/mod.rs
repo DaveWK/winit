@@ -160,7 +160,8 @@ impl TouchHandler for WinitState {
             let window_id = wayland::make_wid(&touch_point.surface);
             let scale_factor = match self.windows.get_mut().get(&window_id) {
                 Some(window) => window.lock().unwrap().scale_factor(),
-                None => return,
+                // The touches on other windows still have to be cancelled.
+                None => continue,
             };
 
             let location = touch_point.location.to_physical(scale_factor);
