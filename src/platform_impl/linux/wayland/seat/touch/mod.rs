@@ -7,13 +7,15 @@ use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::protocol::wl_touch::WlTouch;
 use sctk::reexports::client::{Connection, Proxy, QueueHandle};
 
+use sctk::compositor::SurfaceData;
 use sctk::seat::touch::{TouchData, TouchHandler};
 
 use crate::dpi::LogicalPosition;
 use crate::event::{Touch, TouchPhase, WindowEvent};
 
 use crate::platform_impl::wayland::state::WinitState;
-use crate::platform_impl::wayland::{self, DeviceId};
+use crate::platform_impl::wayland::window::{in_window, Content};
+use crate::platform_impl::wayland::{self, DeviceId, WindowId};
 
 impl TouchHandler for WinitState {
     fn down(
@@ -27,9 +29,15 @@ impl TouchHandler for WinitState {
         id: i32,
         position: (f64, f64),
     ) {
-        let window_id = wayland::make_wid(&surface);
-        let scale_factor = match self.windows.get_mut().get(&window_id) {
-            Some(window) => window.lock().unwrap().scale_factor(),
+        // The content tile is a child of the surface of its window.
+        let parent_surface = surface.data::<SurfaceData>().and_then(|data| data.parent_surface());
+        let window_id = wayland::make_wid(parent_surface.unwrap_or(&surface));
+        let mut window = match self.windows.get_mut().get(&window_id) {
+            Some(window) => window.lock().unwrap(),
+            None => return,
+        };
+        let (content, offset) = match window.content_surface(&surface) {
+            Some(content) => content,
             None => return,
         };
 
@@ -42,21 +50,36 @@ impl TouchHandler for WinitState {
         };
 
         // Update the state of the point.
-        let location = LogicalPosition::<f64>::from(position);
-        seat_state.touch_map.insert(id, TouchPoint { surface, location });
+        let location = in_window(position, offset);
+        let old_point =
+            seat_state.touch_map.insert(id, TouchPoint { window_id, content, location });
 
+        let input = window.content_input(&touch.seat().id());
+        input.touch(content, id, true);
+        input.move_touch(content, id, location);
+
+        self.events_sink.append_content_events(&mut self.window_events_sink.lock().unwrap());
         self.events_sink.push_window_event(
             WindowEvent::Touch(Touch {
                 device_id: crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(
                     DeviceId,
                 )),
                 phase: TouchPhase::Started,
-                location: location.to_physical(scale_factor),
+                location: location.to_physical(window.scale_factor()),
                 force: None,
                 id: id as u64,
             }),
             window_id,
         );
+        drop(window);
+
+        // The compositor has reused the identifier, so an old touch on another window is over.
+        if let Some(old_point) = old_point.filter(|old_point| old_point.window_id != window_id) {
+            if let Some(window) = self.windows.get_mut().get(&old_point.window_id) {
+                let mut window = window.lock().unwrap();
+                window.content_input(&touch.seat().id()).touch(old_point.content, id, false);
+            }
+        }
     }
 
     fn up(
@@ -82,11 +105,16 @@ impl TouchHandler for WinitState {
             None => return,
         };
 
-        let window_id = wayland::make_wid(&touch_point.surface);
-        let scale_factor = match self.windows.get_mut().get(&window_id) {
-            Some(window) => window.lock().unwrap().scale_factor(),
+        let window_id = touch_point.window_id;
+        let mut window = match self.windows.get_mut().get(&window_id) {
+            Some(window) => window.lock().unwrap(),
             None => return,
         };
+
+        // The user may know already that the touch was cancelled.
+        if !window.content_input(&touch.seat().id()).touch(touch_point.content, id, false) {
+            return;
+        }
 
         self.events_sink.push_window_event(
             WindowEvent::Touch(Touch {
@@ -94,7 +122,7 @@ impl TouchHandler for WinitState {
                     DeviceId,
                 )),
                 phase: TouchPhase::Ended,
-                location: touch_point.location.to_physical(scale_factor),
+                location: touch_point.location.to_physical(window.scale_factor()),
                 force: None,
                 id: id as u64,
             }),
@@ -125,13 +153,20 @@ impl TouchHandler for WinitState {
             None => return,
         };
 
-        let window_id = wayland::make_wid(&touch_point.surface);
-        let scale_factor = match self.windows.get_mut().get(&window_id) {
-            Some(window) => window.lock().unwrap().scale_factor(),
+        let window_id = touch_point.window_id;
+        let mut window = match self.windows.get_mut().get(&window_id) {
+            Some(window) => window.lock().unwrap(),
             None => return,
         };
 
-        touch_point.location = LogicalPosition::<f64>::from(position);
+        let location = window.touch_location(touch_point.content, position, touch_point.location);
+
+        // The user may know already that the touch was cancelled.
+        let input = window.content_input(&touch.seat().id());
+        if !input.move_touch(touch_point.content, id, location) {
+            return;
+        }
+        touch_point.location = location;
 
         self.events_sink.push_window_event(
             WindowEvent::Touch(Touch {
@@ -139,7 +174,7 @@ impl TouchHandler for WinitState {
                     DeviceId,
                 )),
                 phase: TouchPhase::Moved,
-                location: touch_point.location.to_physical(scale_factor),
+                location: location.to_physical(window.scale_factor()),
                 force: None,
                 id: id as u64,
             }),
@@ -157,14 +192,19 @@ impl TouchHandler for WinitState {
         };
 
         for (id, touch_point) in seat_state.touch_map.drain() {
-            let window_id = wayland::make_wid(&touch_point.surface);
-            let scale_factor = match self.windows.get_mut().get(&window_id) {
-                Some(window) => window.lock().unwrap().scale_factor(),
+            let window_id = touch_point.window_id;
+            let mut window = match self.windows.get_mut().get(&window_id) {
+                Some(window) => window.lock().unwrap(),
                 // The touches on other windows still have to be cancelled.
                 None => continue,
             };
 
-            let location = touch_point.location.to_physical(scale_factor);
+            // The user may know already that the touch was cancelled.
+            if !window.content_input(&touch.seat().id()).touch(touch_point.content, id, false) {
+                continue;
+            }
+
+            let location = touch_point.location.to_physical(window.scale_factor());
 
             self.events_sink.push_window_event(
                 WindowEvent::Touch(Touch {
@@ -201,10 +241,13 @@ impl TouchHandler for WinitState {
 /// The state of the touch point.
 #[derive(Debug)]
 pub struct TouchPoint {
-    /// The surface on which the point is present.
-    pub surface: WlSurface,
+    /// The window on which the point is present.
+    pub window_id: WindowId,
 
-    /// The location of the point on the surface.
+    /// The part of the content on which the point is present.
+    pub content: Content,
+
+    /// The location of the point in the window.
     pub location: LogicalPosition<f64>,
 }
 

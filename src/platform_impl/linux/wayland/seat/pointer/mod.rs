@@ -31,6 +31,7 @@ use crate::dpi::{LogicalPosition, PhysicalPosition};
 use crate::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 
 use crate::platform_impl::wayland::state::WinitState;
+use crate::platform_impl::wayland::window::{in_window, Content, DueLeaves, PointerStep};
 use crate::platform_impl::wayland::{self, DeviceId, WindowId};
 
 pub mod relative_pointer;
@@ -53,7 +54,7 @@ impl PointerHandler for WinitState {
         };
 
         let themed_pointer = match seat_state.pointer.as_ref() {
-            Some(pointer) => pointer,
+            Some(pointer) => pointer.clone(),
             None => {
                 warn!("Received pointer event without pointer");
                 return;
@@ -73,20 +74,45 @@ impl PointerHandler for WinitState {
 
             let window_id = wayland::make_wid(parent_surface);
 
+            // Report that the pointer left another window before it enters this one.
+            if matches!(event.kind, PointerEventKind::Enter { .. }) {
+                self.flush_held_leaves(DueLeaves::Elsewhere(&seat.id(), window_id));
+            }
+
             // Ensure that window exists.
             let mut window = match self.windows.get_mut().get_mut(&window_id) {
                 Some(window) => window.lock().unwrap(),
                 None => continue,
             };
 
+            // The input on the content tile may have ended just before.
+            self.events_sink.append_content_events(&mut self.window_events_sink.lock().unwrap());
+
+            // No pointer was known to be on the tile when it was destroyed, so ignore late events.
+            if window.is_destroyed_tile(surface) {
+                if let PointerEventKind::Press { button, .. }
+                | PointerEventKind::Release { button, .. } = event.kind
+                {
+                    let pressed = matches!(event.kind, PointerEventKind::Press { .. });
+                    window.content_input(&seat.id()).dropped_tile_button(button, pressed);
+                }
+                continue;
+            }
+
+            // A surface without content belongs to the decorations.
+            let content_surface = window.content_surface(surface);
+            let on_decorations = content_surface.is_none();
+            let (content, offset) = content_surface.unwrap_or((Content::Parent, (0, 0)));
+            let seat_id = seat.id();
+
             let scale_factor = window.scale_factor();
-            let position: PhysicalPosition<f64> =
-                LogicalPosition::new(event.position.0, event.position.1).to_physical(scale_factor);
+            let location = in_window(event.position, offset);
+            let position: PhysicalPosition<f64> = location.to_physical(scale_factor);
 
             match event.kind {
                 // Pointer movements on decorations.
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. }
-                    if parent_surface != surface =>
+                    if on_decorations =>
                 {
                     if let Some(icon) = window.frame_point_moved(
                         seat,
@@ -98,12 +124,12 @@ impl PointerHandler for WinitState {
                         let _ = themed_pointer.set_cursor(connection, icon);
                     }
                 },
-                PointerEventKind::Leave { .. } if parent_surface != surface => {
+                PointerEventKind::Leave { .. } if on_decorations => {
                     window.frame_point_left();
                 },
                 ref kind @ PointerEventKind::Press { button, serial, time }
                 | ref kind @ PointerEventKind::Release { button, serial, time }
-                    if parent_surface != surface =>
+                    if on_decorations =>
                 {
                     let click = match wayland_button_to_winit(button) {
                         MouseButton::Left => FrameClick::Normal,
@@ -123,47 +149,74 @@ impl PointerHandler for WinitState {
                         &mut self.window_compositor_updates,
                     );
                 },
-                // Regular events on the main surface.
+                // Regular events on the content surfaces.
                 PointerEventKind::Enter { .. } => {
-                    self.events_sink
-                        .push_window_event(WindowEvent::CursorEntered { device_id }, window_id);
+                    let input = window.content_input(&seat_id);
+                    let step = input.enter(content);
+                    let moved = input.moves_to(location);
+                    if step == PointerStep::Move {
+                        for button in input.take_lost_buttons() {
+                            let button = wayland_button_to_winit(button);
+                            let state = ElementState::Released;
+                            self.events_sink.push_window_event(
+                                WindowEvent::MouseInput { device_id, state, button },
+                                window_id,
+                            );
+                        }
 
-                    window.pointer_entered(Arc::downgrade(themed_pointer));
+                        // The pointer is still registered, but every enter resets the cursor.
+                        window.reload_cursor_style();
+                    } else {
+                        self.events_sink
+                            .push_window_event(WindowEvent::CursorEntered { device_id }, window_id);
+
+                        window.pointer_entered(Arc::downgrade(&themed_pointer));
+                    }
 
                     // Set the currently focused surface.
                     pointer.winit_data().inner.lock().unwrap().surface = Some(window_id);
 
-                    self.events_sink.push_window_event(
-                        WindowEvent::CursorMoved { device_id, position },
-                        window_id,
-                    );
+                    if moved {
+                        self.events_sink.push_window_event(
+                            WindowEvent::CursorMoved { device_id, position },
+                            window_id,
+                        );
+                    }
                 },
                 PointerEventKind::Leave { .. } => {
-                    window.pointer_left(Arc::downgrade(themed_pointer));
+                    window.content_input(&seat_id).leave(content);
 
-                    // Remove the active surface.
-                    pointer.winit_data().inner.lock().unwrap().surface = None;
-
-                    self.events_sink
-                        .push_window_event(WindowEvent::CursorLeft { device_id }, window_id);
+                    // Only split content has another surface that the pointer could enter.
+                    if window.has_content_tile() {
+                        self.held_leaves.push((seat_id, window_id));
+                    } else if window.content_input(&seat_id).flush_leave() == PointerStep::Leave {
+                        window.pointer_left(&seat_id);
+                        self.events_sink
+                            .push_window_event(WindowEvent::CursorLeft { device_id }, window_id);
+                    }
+                    window.destroy_left_tiles();
                 },
                 PointerEventKind::Motion { .. } => {
-                    self.events_sink.push_window_event(
-                        WindowEvent::CursorMoved { device_id, position },
-                        window_id,
-                    );
+                    if window.content_input(&seat_id).moves_to(location) {
+                        self.events_sink.push_window_event(
+                            WindowEvent::CursorMoved { device_id, position },
+                            window_id,
+                        );
+                    }
                 },
                 ref kind @ PointerEventKind::Press { button, serial, .. }
                 | ref kind @ PointerEventKind::Release { button, serial, .. } => {
                     // Update the last button serial.
                     pointer.winit_data().inner.lock().unwrap().latest_button_serial = serial;
 
+                    let pressed = matches!(kind, PointerEventKind::Press { .. });
+                    if !window.content_input(&seat_id).button(content, button, pressed) {
+                        continue;
+                    }
+
                     let button = wayland_button_to_winit(button);
-                    let state = if matches!(kind, PointerEventKind::Press { .. }) {
-                        ElementState::Pressed
-                    } else {
-                        ElementState::Released
-                    };
+                    let state =
+                        if pressed { ElementState::Pressed } else { ElementState::Released };
                     self.events_sink.push_window_event(
                         WindowEvent::MouseInput { device_id, state, button },
                         window_id,
@@ -299,6 +352,14 @@ impl WinitPointerData {
     /// Active window.
     pub fn focused_window(&self) -> Option<WindowId> {
         self.inner.lock().unwrap().surface
+    }
+
+    /// Forget the active window if it is the given one.
+    pub fn unfocus_window(&self, window_id: WindowId) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.surface == Some(window_id) {
+            inner.surface = None;
+        }
     }
 
     /// Last button serial.

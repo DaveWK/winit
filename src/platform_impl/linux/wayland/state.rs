@@ -23,6 +23,7 @@ use sctk::shm::slot::SlotPool;
 use sctk::shm::{Shm, ShmHandler};
 use sctk::subcompositor::SubcompositorState;
 
+use crate::event::WindowEvent;
 use crate::platform_impl::wayland::event_loop::sink::EventSink;
 use crate::platform_impl::wayland::output::MonitorHandle;
 use crate::platform_impl::wayland::seat::{
@@ -33,8 +34,10 @@ use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
 use crate::platform_impl::wayland::types::wp_fractional_scaling::FractionalScalingManager;
 use crate::platform_impl::wayland::types::wp_viewporter::ViewporterState;
 use crate::platform_impl::wayland::types::xdg_activation::XdgActivationState;
-use crate::platform_impl::wayland::window::{WindowRequests, WindowState};
-use crate::platform_impl::wayland::{WaylandError, WindowId};
+use crate::platform_impl::wayland::window::{
+    take_due_leaves, DueLeaves, PointerStep, WindowRequests, WindowState,
+};
+use crate::platform_impl::wayland::{DeviceId, WaylandError, WindowId};
 use crate::platform_impl::OsError;
 
 /// Winit's Wayland state.
@@ -90,6 +93,12 @@ pub struct WinitState {
     /// Sink to accumulate window events from the compositor, which is latter dispatched in
     /// event loop run.
     pub events_sink: EventSink,
+
+    /// The seats whose pointer left a window with a content tile, and that window.
+    ///
+    /// The user learns about it from [`Self::flush_held_leaves`], unless the pointer has only
+    /// moved to the other part of the window.
+    pub held_leaves: Vec<(ObjectId, WindowId)>,
 
     /// Xdg activation.
     pub xdg_activation: Option<XdgActivationState>,
@@ -189,6 +198,7 @@ impl WinitState {
 
             monitors: Arc::new(Mutex::new(monitors)),
             events_sink: EventSink::new(),
+            held_leaves: Vec::new(),
             loop_handle,
             // Make it true by default.
             dispatched_events: true,
@@ -234,6 +244,26 @@ impl WinitState {
 
             if let Some(window_state) = self.windows.get_mut().get(&focused_window) {
                 window_state.lock().unwrap().reload_cursor_style()
+            }
+        }
+    }
+
+    /// Report the held leaves of pointers that didn't enter the same window again.
+    ///
+    /// Only the leaves that `due` selects are reported. The others stay held.
+    pub(crate) fn flush_held_leaves(&mut self, due: DueLeaves<'_, ObjectId>) {
+        let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
+        for (seat, window_id) in take_due_leaves(&mut self.held_leaves, due) {
+            let mut window = match self.windows.get_mut().get(&window_id) {
+                Some(window) => window.lock().unwrap(),
+                None => continue,
+            };
+
+            // The pointer may have entered the window again.
+            if window.content_input(&seat).flush_leave() == PointerStep::Leave {
+                window.pointer_left(&seat);
+                self.events_sink
+                    .push_window_event(WindowEvent::CursorLeft { device_id }, window_id);
             }
         }
     }

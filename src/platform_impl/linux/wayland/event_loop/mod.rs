@@ -40,6 +40,7 @@ use sink::EventSink;
 
 use super::state::{WindowCompositorUpdate, WinitState};
 use super::window::state::FrameCallbackState;
+use super::window::DueLeaves;
 use super::{logical_to_physical_rounded, DeviceId, WaylandError, WindowId};
 
 type WaylandDispatcher = calloop::Dispatcher<'static, WaylandSource<WinitState>, WinitState>;
@@ -109,6 +110,7 @@ impl<T: 'static> EventLoop<T> {
                 let result = queue.dispatch_pending(winit_state);
                 if result.is_ok()
                     && (!winit_state.events_sink.is_empty()
+                        || !winit_state.held_leaves.is_empty()
                         || !winit_state.window_compositor_updates.is_empty())
                 {
                     winit_state.dispatched_events = true;
@@ -459,6 +461,9 @@ impl<T: 'static> EventLoop<T> {
 
         // Handle non-synthetic events.
         self.with_state(|state| {
+            // The batch of events is over, so the pointers are not just crossing a seam.
+            state.flush_held_leaves(DueLeaves::All);
+            state.events_sink.append_content_events(&mut state.window_events_sink.lock().unwrap());
             buffer_sink.append(&mut state.events_sink);
         });
         for event in buffer_sink.drain() {
@@ -477,6 +482,11 @@ impl<T: 'static> EventLoop<T> {
                 if window_requests.get(window_id).unwrap().take_closed() {
                     mem::drop(window_requests.remove(window_id));
                     mem::drop(state.windows.get_mut().remove(window_id));
+                    for seat in state.seats.values_mut() {
+                        seat.window_closed(*window_id);
+                    }
+                    // The user must not hear from the window after `Destroyed`.
+                    state.window_events_sink.lock().unwrap().discard_content_events(*window_id);
                     return Some(WindowEvent::Destroyed);
                 }
 

@@ -37,6 +37,7 @@ use super::{ActiveEventLoop, WaylandError, WindowId};
 mod content;
 pub(crate) mod state;
 
+pub(crate) use content::input::{in_window, take_due_leaves, Content, DueLeaves, PointerStep};
 pub use content::{ContentLayout, ContentTile, SplitAxis};
 pub use state::WindowState;
 
@@ -241,7 +242,14 @@ impl Window {
         let mut window_state = self.window_state.lock().unwrap();
         let objects = window_state.create_content_tile()?;
         let connection = window_state.connection.clone();
-        Ok(ContentTile::new(objects, Arc::downgrade(&self.window_state), connection))
+        Ok(ContentTile::new(
+            objects,
+            Arc::downgrade(&self.window_state),
+            self.window_id,
+            self.window_events_sink.clone(),
+            self.event_loop_awakener.clone(),
+            connection,
+        ))
     }
 
     pub(crate) fn set_content_layout(

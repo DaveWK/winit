@@ -141,10 +141,13 @@ pub trait WindowExtWayland {
     /// The `wl_surface` pointers that hold the content, and their positions in the window.
     ///
     /// The surface of the window itself comes first. The surface of the [`ContentTile`] follows
-    /// while the content is split. The list is empty for X11 windows.
+    /// while the content is split. The list also has the surface of an earlier tile for as long as
+    /// a mouse pointer is still on it, because a press there belongs to the window as well. The
+    /// list is empty for X11 windows.
     ///
-    /// The pointer of a tile's surface is valid only until the tile is dropped. Get the list again
-    /// whenever it is needed instead of storing it.
+    /// The pointer of a tile's surface is valid only until the tile is dropped, or until the mouse
+    /// pointer leaves it after that. Get the list again whenever it is needed instead of storing
+    /// it.
     #[cfg(wayland_platform)]
     fn content_surfaces(&self) -> Vec<(NonNull<c_void>, LogicalPosition<f64>)>;
 }

@@ -1,6 +1,6 @@
 //! How the content of a window is divided between its surfaces.
 
-use std::sync::{Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use sctk::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
@@ -11,6 +11,11 @@ use sctk::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 use super::state::WindowState;
 use crate::dpi::LogicalSize;
+use crate::event::WindowEvent;
+use crate::platform_impl::wayland::event_loop::sink::EventSink;
+use crate::platform_impl::wayland::WindowId;
+
+pub(super) mod input;
 
 /// The direction in which the two parts of split window content are placed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +40,10 @@ pub enum ContentLayout {
         /// This is the width of the first part for [`SplitAxis::Horizontal`], and its height for
         /// [`SplitAxis::Vertical`]. It must be above 0 and below the length of the window on that
         /// axis.
+        ///
+        /// Some compositors don't tell which part a touch is on when it moves. Winit then expects
+        /// that a touch moves by less than half this length between two events, so a short first
+        /// part can make touches jump by up to its length.
         at: u32,
     },
 }
@@ -82,9 +91,38 @@ impl ContentLayout {
     }
 }
 
+/// The position of the child surface in the window, in logical units.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct TilePosition {
+    split: Option<(i32, i32)>,
+    offset: (i32, i32),
+}
+
+impl TilePosition {
+    /// Set the position for a new layout, or [`None`] when the content is not split.
+    pub fn set(&mut self, split: Option<(i32, i32)>) {
+        self.split = split;
+        self.offset = split.unwrap_or(self.offset);
+    }
+
+    /// The position in the current layout, or [`None`] while the content is not split.
+    pub fn split(&self) -> Option<(i32, i32)> {
+        self.split
+    }
+
+    /// The offset of input on the child surface.
+    ///
+    /// This is the position in the latest split layout. It outlasts that layout, because events for
+    /// the child surface can still arrive afterwards.
+    pub fn offset(&self) -> (i32, i32) {
+        self.offset
+    }
+}
+
 /// The Wayland objects of a content tile.
 ///
-/// Clones refer to the same objects. [`ContentTile`] destroys them.
+/// Clones refer to the same objects. [`ContentTile`] destroys them, or the state of the window if a
+/// pointer was still on the tile.
 #[derive(Debug, Clone)]
 pub(crate) struct TileObjects {
     /// The child surface.
@@ -96,6 +134,13 @@ pub(crate) struct TileObjects {
 }
 
 impl TileObjects {
+    /// Remove the content from the screen without waiting for the next commit of the parent.
+    pub fn unmap(&self) {
+        self.subsurface.set_desync();
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+    }
+
     /// Destroy the objects.
     pub fn destroy(&self) {
         // NOTE: The viewport and the role must be destroyed before the surface.
@@ -125,13 +170,19 @@ impl TileObjects {
 ///
 /// To return to one surface:
 ///
-/// 1. Call [`detach`](Self::detach) and set [`ContentLayout::Whole`].
-/// 2. Present all the content to the window. This removes the tile from the screen.
-/// 3. Drop the tile once the compositor has applied that present.
+/// 1. Wait until [`input_held`](Self::input_held) is false, unless a failure leaves no time for it.
+/// 2. Call [`detach`](Self::detach) and set [`ContentLayout::Whole`].
+/// 3. Present all the content to the window. This removes the tile from the screen.
+/// 4. Drop the tile once the compositor has applied that present.
 ///
 /// Dropping the tile takes effect immediately, so dropping it earlier can leave its part of the
 /// window blank for a moment. Dropping it while the content is still split also returns the window
 /// to [`ContentLayout::Whole`].
+///
+/// Input on the tile is reported as input on the window, with positions relative to the window.
+/// That goes on for a pointer that is on the tile when it is dropped, and for the buttons held
+/// there. Winit keeps the invisible surface until the pointer leaves it, because some compositors
+/// send clicks and scrolling to no surface otherwise. Dropping the tile cancels the touches on it.
 ///
 /// Keep the window alive for as long as the tile is in use. Destroy everything that was created
 /// from the handles of the tile, such as a swapchain, before dropping it.
@@ -148,6 +199,15 @@ pub struct ContentTile {
     /// NOTE: Dropping the tile locks this, so the state must never own a [`ContentTile`].
     window_state: Weak<Mutex<WindowState>>,
 
+    /// The window that the tile belongs to.
+    window_id: WindowId,
+
+    /// The sink for the events that end the input on the tile.
+    events_sink: Arc<Mutex<EventSink>>,
+
+    /// The source that wakes up the event loop for those events.
+    event_loop_awakener: calloop::ping::Ping,
+
     /// The connection, which keeps the raw handles valid even without the window.
     #[cfg_attr(not(feature = "rwh_06"), allow(dead_code))]
     connection: Connection,
@@ -157,31 +217,78 @@ impl ContentTile {
     pub(super) fn new(
         objects: TileObjects,
         window_state: Weak<Mutex<WindowState>>,
+        window_id: WindowId,
+        events_sink: Arc<Mutex<EventSink>>,
+        event_loop_awakener: calloop::ping::Ping,
         connection: Connection,
     ) -> Self {
-        Self { objects, window_state, connection }
+        Self { objects, window_state, window_id, events_sink, event_loop_awakener, connection }
+    }
+
+    /// Whether a mouse button or a touch is held that started on the tile.
+    ///
+    /// Removing the content of the tile cancels the touches, and a compositor could end the press.
+    /// Unless the tile can't be used any more, wait until this is false before calling
+    /// [`detach`](Self::detach). A pointer that leaves the tile no longer holds its buttons.
+    pub fn input_held(&self) -> bool {
+        self.window_state.upgrade().is_some_and(|window_state| {
+            window_state.lock().unwrap_or_else(PoisonError::into_inner).tile_input_held()
+        })
     }
 
     /// Remove the content of the tile.
     ///
     /// The tile disappears with the next present to the window, which should follow a change to
     /// [`ContentLayout::Whole`].
+    ///
+    /// This cancels the touches on the tile. The pointer and its buttons are not affected, unless
+    /// the compositor moves the pointer to another surface.
     pub fn detach(&self) {
         // The surface is synchronized, so this is cached until the parent's next commit.
         self.objects.surface.attach(None, 0, 0);
         self.objects.surface.commit();
+
+        self.update_window(WindowState::cancel_tile_touches);
+    }
+
+    /// Update the state of the window, and send the events that this results in.
+    fn update_window(&self, update: impl FnOnce(&mut WindowState) -> Vec<WindowEvent>) {
+        // The window may be gone already.
+        let Some(window_state) = self.window_state.upgrade() else {
+            return;
+        };
+
+        // NOTE: This also runs on drop, where a panic elsewhere must not cause another one.
+        let mut window_state = window_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let events = update(&mut window_state);
+        if events.is_empty() {
+            return;
+        }
+
+        // NOTE: The state of the window stays locked to keep the order of the events.
+        let mut events_sink = self.events_sink.lock().unwrap_or_else(PoisonError::into_inner);
+        for event in events {
+            events_sink.push_content_event(event, self.window_id);
+        }
+        drop(events_sink);
+        drop(window_state);
+
+        self.event_loop_awakener.ping();
     }
 }
 
 impl Drop for ContentTile {
     fn drop(&mut self) {
-        // The window may be gone already.
-        if let Some(window_state) = self.window_state.upgrade() {
-            // NOTE: A panic elsewhere must not cause another one here.
-            window_state.lock().unwrap_or_else(PoisonError::into_inner).content_tile_dropped();
-        }
+        let mut destroy = true;
+        self.update_window(|window_state| {
+            let (events, unused) = window_state.content_tile_dropped();
+            destroy = unused;
+            events
+        });
 
-        self.objects.destroy();
+        if destroy {
+            self.objects.destroy();
+        }
     }
 }
 
@@ -261,5 +368,14 @@ mod tests {
     fn content_tile_is_send_and_sync() {
         fn needs_send_sync<T: Send + Sync + 'static>() {}
         needs_send_sync::<ContentTile>();
+    }
+
+    #[test]
+    fn returning_to_the_whole_layout_keeps_the_offset() {
+        let mut position = TilePosition::default();
+        position.set(Some((900, 0)));
+        position.set(None);
+        assert_eq!(position.split(), None);
+        assert_eq!(position.offset(), (900, 0));
     }
 }

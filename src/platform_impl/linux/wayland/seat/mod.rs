@@ -1,5 +1,6 @@
 //! Seat handling.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use ahash::AHashMap;
@@ -18,6 +19,8 @@ use sctk::seat::{Capability as SeatCapability, SeatHandler, SeatState};
 use crate::event::WindowEvent;
 use crate::keyboard::ModifiersState;
 use crate::platform_impl::wayland::state::WinitState;
+use crate::platform_impl::wayland::window::{DueLeaves, WindowState};
+use crate::platform_impl::wayland::WindowId;
 
 mod keyboard;
 mod pointer;
@@ -62,6 +65,11 @@ pub struct WinitSeatState {
 impl WinitSeatState {
     pub fn new() -> Self {
         Default::default()
+    }
+
+    /// Forget the touches on a closed window. Its id may be reused by another one.
+    pub fn window_closed(&mut self, window_id: WindowId) {
+        self.touch_map.retain(|_, touch_point| touch_point.window_id != window_id);
     }
 }
 
@@ -169,6 +177,8 @@ impl SeatHandler for WinitState {
                         touch.release();
                     }
                 }
+
+                self.end_device_input(|window| window.content_input(&seat.id()).touch_removed());
             },
             SeatCapability::Pointer => {
                 if let Some(relative_pointer) = seat_state.relative_pointer.take() {
@@ -190,6 +200,10 @@ impl SeatHandler for WinitState {
                         pointer.pointer().release();
                     }
                 }
+
+                // A new pointer must not continue where this one left.
+                self.flush_held_leaves(DueLeaves::Seat(&seat.id()));
+                self.end_device_input(|window| window.remove_pointer_input(&seat.id()));
             },
             SeatCapability::Keyboard => {
                 seat_state.keyboard_state = None;
@@ -214,12 +228,33 @@ impl SeatHandler for WinitState {
         _queue_handle: &QueueHandle<Self>,
         seat: WlSeat,
     ) {
+        // The seat can't enter the other part of a window any more.
+        self.flush_held_leaves(DueLeaves::Seat(&seat.id()));
+        self.end_device_input(|window| window.remove_seat_input(&seat.id()));
+
         let _ = self.seats.remove(&seat.id());
         self.on_keyboard_destroy(&seat.id());
     }
 }
 
 impl WinitState {
+    /// Forget the input of a device that is gone on each window.
+    ///
+    /// `end` returns whether something was held on the content tile of the window. The user gets no
+    /// event for its end, but may be waiting for it to stop a split, so the window is redrawn.
+    fn end_device_input(&mut self, end: impl Fn(&mut WindowState) -> bool) {
+        for (window_id, window) in self.windows.get_mut() {
+            if !end(&mut window.lock().unwrap()) {
+                continue;
+            }
+
+            if let Some(requests) = self.window_requests.get_mut().get(window_id) {
+                requests.redraw_requested.store(true, Ordering::Relaxed);
+                self.dispatched_events = true;
+            }
+        }
+    }
+
     fn on_keyboard_destroy(&mut self, seat: &ObjectId) {
         for (window_id, window) in self.windows.get_mut() {
             let mut window = window.lock().unwrap();

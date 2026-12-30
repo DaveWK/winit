@@ -6,7 +6,7 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use ahash::HashSet;
+use ahash::{AHashMap, HashSet};
 use tracing::{info, warn};
 
 use sctk::reexports::client::backend::ObjectId;
@@ -33,14 +33,16 @@ use sctk::shm::Shm;
 use sctk::subcompositor::SubcompositorState;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 
-use super::content::{ContentLayout, TileObjects};
+use super::content::input::{self, Content, ContentInput};
+use super::content::{ContentLayout, TileObjects, TilePosition};
 use crate::cursor::CustomCursor as RootCustomCursor;
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use crate::error::{ExternalError, NotSupportedError};
-use crate::platform_impl::wayland::logical_to_physical_rounded;
+use crate::event::WindowEvent;
 use crate::platform_impl::wayland::types::cursor::{CustomCursor, SelectedCursor};
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
 use crate::platform_impl::wayland::types::wp_viewporter::ViewporterState;
+use crate::platform_impl::wayland::{logical_to_physical_rounded, make_wid};
 use crate::platform_impl::{PlatformCustomCursor, WindowId};
 use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
 
@@ -155,6 +157,18 @@ pub struct WindowState {
     /// The content tile of the window, for as long as its owner keeps it.
     content_tile: Option<RegisteredTile>,
 
+    /// The content tiles that their owner dropped while a pointer was on them.
+    ///
+    /// Without content they are invisible, but the pointer stays on them until it moves. See
+    /// [`Self::content_tile_dropped`].
+    resting_tiles: Vec<RegisteredTile>,
+
+    /// The number of content tiles that the window has had so far.
+    tile_count: u32,
+
+    /// The input of each seat on the content.
+    content_input: AHashMap<ObjectId, ContentInput>,
+
     /// Whether the window receives pointer and touch input.
     cursor_hittest: bool,
 
@@ -206,6 +220,9 @@ impl WindowState {
             compositor,
             connection,
             content_tile: None,
+            resting_tiles: Vec::new(),
+            tile_count: 0,
+            content_input: Default::default(),
             cursor_hittest: true,
             csd_fails: false,
             cursor_grab_mode: GrabState::new(),
@@ -638,18 +655,21 @@ impl WindowState {
         let _ = self.set_cursor_grab_inner(mode);
     }
 
-    /// Pointer has left the top-level.
-    pub fn pointer_left(&mut self, removed: Weak<ThemedPointer<WinitPointerData>>) {
-        let mut new_pointers = Vec::new();
-        for pointer in self.pointers.drain(..) {
-            if let Some(pointer) = pointer.upgrade() {
-                if pointer.pointer() != removed.upgrade().unwrap().pointer() {
-                    new_pointers.push(Arc::downgrade(&pointer));
-                }
-            }
-        }
+    /// The pointer of the seat has left the top-level.
+    pub fn pointer_left(&mut self, seat: &ObjectId) {
+        let window_id = make_wid(self.window.wl_surface());
+        self.pointers.retain(|pointer| {
+            let Some(pointer) = pointer.upgrade() else {
+                return false;
+            };
 
-        self.pointers = new_pointers;
+            let data = pointer.pointer().winit_data();
+            let left = data.seat().id() == *seat;
+            if left {
+                data.unfocus_window(window_id);
+            }
+            !left
+        });
     }
 
     /// Refresh the decorations frame if it's present returning whether the client should redraw.
@@ -697,7 +717,7 @@ impl WindowState {
 
     /// Whether the content is divided between the window and its content tile.
     fn is_split(&self) -> bool {
-        self.content_tile.as_ref().is_some_and(|tile| tile.position.is_some())
+        self.content_tile.as_ref().is_some_and(|tile| tile.position.split().is_some())
     }
 
     /// Whether nothing about the window or the compositor prevents splitting the content.
@@ -728,16 +748,144 @@ impl WindowState {
         let viewport = viewporter.get_viewport(&surface, &self.queue_handle);
         surface.set_input_region(input_region.as_ref().map(Region::wl_region));
         let objects = TileObjects { surface, subsurface, viewport };
-        self.content_tile = Some(RegisteredTile { objects: objects.clone(), position: None });
+        self.tile_count += 1;
+        self.content_tile = Some(RegisteredTile {
+            number: self.tile_count,
+            objects: objects.clone(),
+            position: TilePosition::default(),
+        });
         Ok(objects)
     }
 
-    /// Forget the content tile, whose owner is about to destroy it.
-    pub(super) fn content_tile_dropped(&mut self) {
+    /// Forget the content tile, whose owner no longer needs it.
+    ///
+    /// If a pointer is on the tile, this keeps its objects until the pointer leaves. A compositor
+    /// may look for the surface under a pointer only when it moves. If its surface was destroyed
+    /// before that, clicks and scrolling would reach no surface at all.
+    ///
+    /// Returns the events to send, and whether the owner has to destroy the objects.
+    pub(super) fn content_tile_dropped(&mut self) -> (Vec<WindowEvent>, bool) {
+        let events = self.cancel_tile_touches();
         if self.is_split() {
             let _ = self.set_content_layout(ContentLayout::Whole);
         }
-        self.content_tile = None;
+
+        let resting = self.content_tile.take().filter(|tile| self.pointer_on(tile.number));
+        let destroy = resting.is_none();
+        if let Some(tile) = resting {
+            // The owner expects that dropping the tile removes it from the screen immediately.
+            tile.objects.unmap();
+            self.resting_tiles.push(tile);
+        }
+        (events, destroy)
+    }
+
+    /// Destroy the dropped content tiles that no pointer is on any more.
+    pub fn destroy_left_tiles(&mut self) {
+        let tiles = std::mem::take(&mut self.resting_tiles);
+        let (kept, left): (Vec<_>, Vec<_>) =
+            tiles.into_iter().partition(|tile| self.pointer_on(tile.number));
+        self.resting_tiles = kept;
+        left.iter().for_each(|tile| tile.objects.destroy());
+    }
+
+    /// Whether the pointer of any seat is on the tile.
+    fn pointer_on(&self, tile: u32) -> bool {
+        self.content_input.values().any(|input| input.pointer_on(tile))
+    }
+
+    /// Cancel the touches of all seats on the content tile, and return the events to send.
+    pub(super) fn cancel_tile_touches(&mut self) -> Vec<WindowEvent> {
+        let Some(tile) = self.content_tile.as_ref().map(|tile| tile.number) else {
+            return Vec::new();
+        };
+        let scale_factor = self.scale_factor;
+        self.content_input
+            .values_mut()
+            .flat_map(|seat| input::cancel_touches(seat.take_touches(tile), scale_factor))
+            .collect()
+    }
+
+    /// Whether a button or a touch of any seat is held on the content tile.
+    pub(super) fn tile_input_held(&self) -> bool {
+        self.content_tile.as_ref().is_some_and(|tile| {
+            self.content_input.values().any(|input| input.child_held(tile.number))
+        })
+    }
+
+    /// Whether the pointer could be on another surface of the window than its own.
+    ///
+    /// A tile can be on screen even without a split layout, and a pointer can be on a tile that
+    /// was dropped already.
+    pub fn has_content_tile(&self) -> bool {
+        self.tiles().next().is_some()
+    }
+
+    /// The content tile, and the ones that remain only for the pointer on them.
+    fn tiles(&self) -> impl Iterator<Item = &RegisteredTile> {
+        self.content_tile.iter().chain(&self.resting_tiles)
+    }
+
+    /// The input of the seat on the content.
+    pub(crate) fn content_input(&mut self, seat: &ObjectId) -> &mut ContentInput {
+        self.content_input.entry(seat.clone()).or_default()
+    }
+
+    /// Forget the input of a seat that is gone.
+    ///
+    /// Returns whether a button or a touch was held on the content tile.
+    pub fn remove_seat_input(&mut self, seat: &ObjectId) -> bool {
+        let held = self.tile_input_held();
+        self.content_input.remove(seat);
+        self.destroy_left_tiles();
+        held && !self.tile_input_held()
+    }
+
+    /// Forget the pointer of a seat that lost it.
+    ///
+    /// Returns whether a button was held on a content tile.
+    pub fn remove_pointer_input(&mut self, seat: &ObjectId) -> bool {
+        let held = self.content_input(seat).pointer_removed();
+        self.destroy_left_tiles();
+        held
+    }
+
+    /// Which part of the content the surface holds, and the offset of input on it.
+    ///
+    /// Returns [`None`] for other surfaces, such as the ones of the window frame.
+    pub(crate) fn content_surface(&self, surface: &WlSurface) -> Option<(Content, (i32, i32))> {
+        if surface == self.window.wl_surface() {
+            return Some((Content::Parent, (0, 0)));
+        }
+
+        let tile = self.tiles().find(|tile| tile.objects.surface == *surface)?;
+        Some((Content::Child(tile.number), tile.position.offset()))
+    }
+
+    /// Whether the surface belonged to a content tile that was destroyed already, which can still
+    /// have events queued.
+    ///
+    /// Once the window has had a tile, this is true for all its destroyed surfaces, including the
+    /// ones of the window frame. The handler skips their late events as well.
+    pub fn is_destroyed_tile(&self, surface: &WlSurface) -> bool {
+        self.tile_count > 0 && !surface.is_alive()
+    }
+
+    /// The location in the window of a touch that began on this part of the content and moved.
+    ///
+    /// `last` is its last location.
+    pub(crate) fn touch_location(
+        &self,
+        content: Content,
+        position: (f64, f64),
+        last: LogicalPosition<f64>,
+    ) -> LogicalPosition<f64> {
+        // The tile may have moved since the touch began. Until it is dropped, the compositor can
+        // still use it, even if the content is no longer split.
+        let parent = (0, 0);
+        let tile = self.content_tile.as_ref().map_or(parent, |tile| tile.position.offset());
+        let offsets = if content == Content::Parent { [parent, tile] } else { [tile, parent] };
+        input::touch_location(position, offsets, last)
     }
 
     /// Set whether the window receives pointer and touch input.
@@ -789,7 +937,7 @@ impl WindowState {
         }
 
         if let Some(tile) = self.content_tile.as_mut() {
-            tile.position = rects.map(|rects| rects.offset);
+            tile.position.set(rects.map(|rects| rects.offset));
             if let Some(rects) = rects {
                 // NOTE: The position is part of the parent's state, and the rest of the child's.
                 // The buffer scale stays at 1, because the viewporter is used only together with
@@ -808,13 +956,14 @@ impl WindowState {
     /// The surfaces that hold the content and their positions in the window, parent first.
     pub fn content_surfaces(&self) -> Vec<(NonNull<c_void>, LogicalPosition<f64>)> {
         let parent = (self.window.wl_surface(), (0, 0));
-        let child = self
-            .content_tile
-            .as_ref()
-            .and_then(|tile| tile.position.map(|position| (&tile.objects.surface, position)));
+        // A press can also land on a tile without content while the pointer is still on it.
+        let children = self
+            .tiles()
+            .filter(|tile| tile.position.split().is_some() || self.pointer_on(tile.number))
+            .map(|tile| (&tile.objects.surface, tile.position.offset()));
 
         std::iter::once(parent)
-            .chain(child)
+            .chain(children)
             .filter_map(|(surface, (x, y))| {
                 let surface = NonNull::new(surface.id().as_ptr().cast())?;
                 Some((surface, LogicalPosition::new(x.into(), y.into())))
@@ -1311,6 +1460,11 @@ impl WindowState {
 
 impl Drop for WindowState {
     fn drop(&mut self) {
+        // The surface of the window has to outlive its children.
+        for tile in self.resting_tiles.drain(..) {
+            tile.objects.destroy();
+        }
+
         if let Some(blur) = self.blur.take() {
             blur.release();
         }
@@ -1328,13 +1482,16 @@ impl Drop for WindowState {
     }
 }
 
-/// A content tile that its owner has not dropped yet.
+/// A content tile that its owner has not dropped yet, or that a pointer is still on.
 struct RegisteredTile {
-    /// The Wayland objects, which the owner destroys.
+    /// The number that identifies the tile in the window.
+    number: u32,
+
+    /// The Wayland objects, which the owner destroys unless a pointer is on the tile.
     objects: TileObjects,
 
-    /// The position in the window, in logical units, or [`None`] while the content is not split.
-    position: Option<(i32, i32)>,
+    /// The position in the window.
+    position: TilePosition,
 }
 
 /// The state of the cursor grabs.
